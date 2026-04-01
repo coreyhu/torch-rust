@@ -71,6 +71,10 @@ def maximum(a, b):
         return AutogradTensor(_raw_maximum(a.data, b.data))
     return _raw_maximum(a, b)
 
+# Submodules
+from cakelamp import nn
+from cakelamp import optim
+
 # For raw tensor access
 RawTensor = _RawTensor
 

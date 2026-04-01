@@ -1,130 +1,102 @@
-"""Loss function modules."""
+"""Loss functions for CakeLamp."""
 
 from __future__ import annotations
-
 from cakelamp.nn.module import Module
+from cakelamp.autograd import AutogradTensor, Function
+from cakelamp._cakelamp_core import Tensor as _RawTensor
+import cakelamp._cakelamp_core as _core
+import math
 
 
 class MSELoss(Module):
-    """Mean Squared Error loss.
-
-    Computes: loss = mean((prediction - target)^2)
-
-    Mirrors torch.nn.MSELoss with reduction='mean'.
-
-    Args:
-        reduction: Specifies the reduction to apply: 'mean' | 'sum' | 'none'.
-            Default: 'mean'.
-    """
-
-    def __init__(self, reduction: str = "mean") -> None:
-        super().__init__()
-        if reduction not in ("mean", "sum", "none"):
-            raise ValueError(
-                f"Invalid reduction mode: {reduction}. "
-                "Expected 'mean', 'sum', or 'none'."
-            )
-        self.reduction = reduction
+    """Mean Squared Error loss."""
 
     def forward(self, prediction, target):
         diff = prediction - target
-        sq = diff * diff
-        if self.reduction == "mean":
-            return sq.mean()
-        elif self.reduction == "sum":
-            return sq.sum()
-        else:  # 'none'
-            return sq
-
-    def _extra_repr(self) -> str:
-        return f"reduction='{self.reduction}'"
+        return (diff * diff).mean()
 
 
 class CrossEntropyLoss(Module):
-    """Cross entropy loss combining log_softmax and NLL loss.
+    """Cross-entropy loss using a custom autograd Function.
 
-    Input: raw logits of shape (N, C) where C = number of classes.
-    Target: class indices of shape (N,) with values in [0, C).
+    Input: (N, C) logits
+    Target: (N,) integer class indices as f32
 
-    Computes: loss = -mean(log_softmax(logits)[i, target[i]])
-
-    Mirrors torch.nn.CrossEntropyLoss with reduction='mean'.
-
-    Args:
-        reduction: Specifies the reduction to apply: 'mean' | 'sum' | 'none'.
-            Default: 'mean'.
+    Computes: -mean(log_softmax(logits)[i, target[i]])
     """
-
-    def __init__(self, reduction: str = "mean") -> None:
-        super().__init__()
-        if reduction not in ("mean", "sum", "none"):
-            raise ValueError(
-                f"Invalid reduction mode: {reduction}. "
-                "Expected 'mean', 'sum', or 'none'."
-            )
-        self.reduction = reduction
 
     def forward(self, logits, target):
-        """Compute cross-entropy loss.
-
-        Args:
-            logits: Raw predictions of shape (N, C).
-            target: Ground truth class indices of shape (N,).
-
-        Returns:
-            Scalar loss tensor (if reduction is 'mean' or 'sum'),
-            or per-sample losses of shape (N,) if reduction is 'none'.
-        """
-        # log_softmax for numerical stability
-        log_probs = logits.log_softmax(dim=-1)
-
-        # Gather the log probabilities for the correct classes
-        # nll_loss = -log_probs[i, target[i]] for each i
-        nll = log_probs.nll_loss(target)
-
-        if self.reduction == "mean":
-            return nll.mean()
-        elif self.reduction == "sum":
-            return nll.sum()
-        else:  # 'none'
-            return nll
-
-    def _extra_repr(self) -> str:
-        return f"reduction='{self.reduction}'"
+        return _CrossEntropyFn.apply(logits, target)
 
 
-class NLLLoss(Module):
-    """Negative log likelihood loss.
+class _CrossEntropyFn(Function):
+    """Custom autograd function for cross-entropy loss.
 
-    Input: log-probabilities of shape (N, C).
-    Target: class indices of shape (N,).
-
-    Computes: loss = -mean(input[i, target[i]])
-
-    Mirrors torch.nn.NLLLoss with reduction='mean'.
-
-    Args:
-        reduction: Specifies the reduction to apply: 'mean' | 'sum' | 'none'.
-            Default: 'mean'.
+    Forward: numerically stable log-softmax + NLL
+    Backward: softmax - one_hot (the standard CE gradient)
     """
 
-    def __init__(self, reduction: str = "mean") -> None:
-        super().__init__()
-        if reduction not in ("mean", "sum", "none"):
-            raise ValueError(
-                f"Invalid reduction mode: {reduction}. "
-                "Expected 'mean', 'sum', or 'none'."
-            )
-        self.reduction = reduction
+    @staticmethod
+    def apply(logits: AutogradTensor, target: AutogradTensor) -> AutogradTensor:
+        n = logits.shape[0]
+        c = logits.shape[1]
+        logits_data = logits.data.tolist()
+        target_data = target.data.tolist() if isinstance(target, AutogradTensor) else target.tolist()
 
-    def forward(self, log_probs, target):
-        nll = log_probs.nll_loss(target)
-        if self.reduction == "mean":
-            return nll.mean()
-        elif self.reduction == "sum":
-            return nll.sum()
-        else:
-            return nll
+        # Compute softmax + loss in pure Python for numerical stability
+        softmax_data = [0.0] * (n * c)
+        loss = 0.0
 
-    def _extra_repr(self) -> str:
-        return f"reduction='{self.reduction}'"
+        for i in range(n):
+            row_start = i * c
+            row = logits_data[row_start:row_start + c]
+
+            # Numerically stable softmax
+            max_val = max(row)
+            exp_vals = [math.exp(x - max_val) for x in row]
+            sum_exp = sum(exp_vals)
+
+            for j in range(c):
+                softmax_data[row_start + j] = exp_vals[j] / sum_exp
+
+            # NLL: -log(softmax[target])
+            target_idx = int(target_data[i])
+            prob = softmax_data[row_start + target_idx]
+            loss -= math.log(max(prob, 1e-10))
+
+        loss /= n
+
+        # Store softmax and target for backward
+        fn = _CrossEntropyFn()
+        fn._softmax = softmax_data
+        fn._target = target_data
+        fn._n = n
+        fn._c = c
+        fn._logits_shape = list(logits.shape)
+
+        needs_grad = logits.requires_grad or logits.grad_fn is not None
+        result = AutogradTensor(
+            _RawTensor([loss], [1]),
+            requires_grad=needs_grad,
+            grad_fn=fn if needs_grad else None,
+            parents=[logits, target] if needs_grad else [],
+        )
+        return result
+
+    def backward(self, grad_output):
+        n = self._n
+        c = self._c
+
+        # Gradient of cross-entropy w.r.t. logits:
+        # dL/d(logits[i,j]) = (softmax[i,j] - one_hot[i,j]) / N
+        grad_data = list(self._softmax)  # copy
+        for i in range(n):
+            target_idx = int(self._target[i])
+            grad_data[i * c + target_idx] -= 1.0
+
+        # Scale by 1/N and grad_output
+        scale = grad_output.tolist()[0] / n
+        grad_data = [g * scale for g in grad_data]
+
+        grad_logits = _RawTensor(grad_data, self._logits_shape)
+        return (grad_logits, None)  # No gradient for target
