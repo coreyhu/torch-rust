@@ -4,9 +4,14 @@ version = "0.1.0"
 edition = "2021"
 description = "Pure Rust linear algebra backend for CakeLamp"
 
+[lib]
+name = "cakelamp_core"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 rand = "0.8"
+pyo3 = { version = "0.22", features = ["extension-module"], optional = true }
 
 [features]
 default = []
-pyo3 = []
+python = ["pyo3"]
