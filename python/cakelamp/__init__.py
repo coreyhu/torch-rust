@@ -73,6 +73,8 @@ def maximum(a, b):
 # For raw tensor access
 RawTensor = _RawTensor
 
+from cakelamp import optim
+
 __all__ = [
     "Tensor",
     "AutogradTensor",
@@ -88,4 +90,5 @@ __all__ = [
     "sum",
     "mean",
     "maximum",
+    "optim",
 ]
