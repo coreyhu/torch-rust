@@ -322,6 +322,10 @@ def _reduce_grad_to_shape(grad: _RawTensor, target_shape) -> _RawTensor:
     if grad_shape == target_shape:
         return grad
 
+    # Save original target ndim BEFORE padding
+    orig_ndim = len(target_shape)
+    orig_target_shape = list(target_shape)
+
     # Pad target shape with leading 1s to match ndim
     while len(target_shape) < len(grad_shape):
         target_shape = [1] + target_shape
@@ -333,15 +337,12 @@ def _reduce_grad_to_shape(grad: _RawTensor, target_shape) -> _RawTensor:
             result = result.sum(dim=i, keepdim=True)
 
     # Remove leading dims if target had fewer dims
-    result_shape = list(result.shape)
-    orig_target = list(target_shape)
-    while len(result_shape) > len(orig_target):
+    while len(list(result.shape)) > orig_ndim:
         result = result.squeeze(0)
-        result_shape = list(result.shape)
 
-    # Reshape to target
-    if list(result.shape) != list(target_shape):
-        result = result.reshape(target_shape)
+    # Reshape to original (unpadded) target shape
+    if list(result.shape) != orig_target_shape:
+        result = result.reshape(orig_target_shape)
 
     return result
 
