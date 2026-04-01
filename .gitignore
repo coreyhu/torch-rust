@@ -5,3 +5,13 @@ __pycache__/
 dist/
 build/
 .venv/
+*.so
+*.pyd
+*.pyc
+__pycache__/
+.venv/
+*.egg-info/
+dist/
+build/
+uv.lock
+.pytest_cache/

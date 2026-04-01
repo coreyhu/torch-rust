@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cakelamp"
+version = "0.1.0"
+description = "A lightweight deep learning framework built from scratch"
+requires-python = ">=3.9"
+
+[tool.maturin]
+manifest-path = "crates/cakelamp-core/Cargo.toml"
+features = ["python"]
+module-name = "cakelamp._cakelamp_core"
+python-source = "python"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
