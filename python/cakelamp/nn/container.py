@@ -1,47 +1,29 @@
-"""Container modules."""
+"""Container modules for CakeLamp nn."""
 
 from __future__ import annotations
-
 from collections import OrderedDict
-from typing import Any, Iterator, TYPE_CHECKING
-
+from typing import Iterator
 from cakelamp.nn.module import Module
-
-if TYPE_CHECKING:
-    from cakelamp.tensor import Tensor
 
 
 class Sequential(Module):
-    """A sequential container that passes input through a sequence of modules.
+    """Sequential container: modules are applied in order.
 
     Mirrors torch.nn.Sequential.
-
-    Modules are added in the order they are passed and executed in that order.
-
-    Example::
-
-        model = nn.Sequential(
-            nn.Linear(784, 128),
-            nn.ReLU(),
-            nn.Linear(128, 10),
-        )
-        output = model(x)
     """
 
-    def __init__(self, *args: Module) -> None:
+    def __init__(self, *args):
         super().__init__()
         if len(args) == 1 and isinstance(args[0], OrderedDict):
             for key, module in args[0].items():
                 self._modules[key] = module
                 object.__setattr__(self, key, module)
         else:
-            for idx, module in enumerate(args):
-                key = str(idx)
-                self._modules[key] = module
-                object.__setattr__(self, key, module)
+            for i, mod in enumerate(args):
+                self._modules[str(i)] = mod
+                object.__setattr__(self, str(i), mod)
 
-    def forward(self, x: "Tensor") -> "Tensor":
-        """Pass input through each module sequentially."""
+    def forward(self, x):
         for module in self._modules.values():
             x = module(x)
         return x
@@ -60,3 +42,10 @@ class Sequential(Module):
 
     def __iter__(self) -> Iterator[Module]:
         return iter(self._modules.values())
+
+    def __repr__(self):
+        lines = ["Sequential("]
+        for name, mod in self._modules.items():
+            lines.append(f"  ({name}): {mod}")
+        lines.append(")")
+        return "\n".join(lines)

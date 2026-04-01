@@ -316,34 +316,29 @@ class AutogradTensor:
 
 def _reduce_grad_to_shape(grad: _RawTensor, target_shape) -> _RawTensor:
     """Reduce a gradient tensor to match target shape (undo broadcasting)."""
-    target_shape = list(target_shape)
+    orig_target = list(target_shape)
     grad_shape = list(grad.shape)
 
-    if grad_shape == target_shape:
+    if grad_shape == orig_target:
         return grad
 
-    # Pad target shape with leading 1s to match ndim
-    while len(target_shape) < len(grad_shape):
-        target_shape = [1] + target_shape
+    # Pad target with leading 1s to match grad ndim
+    padded_target = [1] * (len(grad_shape) - len(orig_target)) + list(orig_target)
 
-    # Sum over dimensions that were broadcast
+    # Sum over dimensions that were broadcast (size 1 in target, size > 1 in grad)
+    # Do this in reverse order to not mess up dim indices
     result = grad
-    for i, (gs, ts) in enumerate(zip(grad_shape, target_shape)):
+    dims_to_sum = []
+    for i, (gs, ts) in enumerate(zip(grad_shape, padded_target)):
         if ts == 1 and gs != 1:
-            result = result.sum(dim=i, keepdim=True)
+            dims_to_sum.append(i)
 
-    # Remove leading dims if target had fewer dims
-    result_shape = list(result.shape)
-    orig_target = list(target_shape)
-    while len(result_shape) > len(orig_target):
-        result = result.squeeze(0)
-        result_shape = list(result.shape)
+    for dim in reversed(dims_to_sum):
+        result = result.sum(dim=dim, keepdim=True)
 
-    # Reshape to target
-    if list(result.shape) != list(target_shape):
-        result = result.reshape(target_shape)
-
-    return result
+    # Now reshape to the original target shape
+    result_data = result.tolist()
+    return _RawTensor(result_data, orig_target)
 
 
 # ── Function implementations ────────────────────────────────────────
