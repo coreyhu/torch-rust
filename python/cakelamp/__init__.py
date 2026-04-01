@@ -15,6 +15,7 @@ from cakelamp._cakelamp_core import (
 )
 
 from cakelamp.autograd import AutogradTensor, Function
+from cakelamp import nn
 
 # Re-export AutogradTensor as the primary Tensor
 Tensor = AutogradTensor
@@ -73,11 +74,14 @@ def maximum(a, b):
 # For raw tensor access
 RawTensor = _RawTensor
 
+__version__ = "0.1.0"
+
 __all__ = [
     "Tensor",
     "AutogradTensor",
     "RawTensor",
     "Function",
+    "nn",
     "matmul",
     "add",
     "mul",
