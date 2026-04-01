@@ -1,0 +1,12 @@
+[package]
+name = "cakelamp-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust linear algebra backend for CakeLamp"
+
+[dependencies]
+rand = "0.8"
+
+[features]
+default = []
+pyo3 = []
