@@ -1,6 +1,13 @@
 //! Tensor operations: element-wise, reductions, matmul, broadcasting.
+//!
+//! Performance optimizations:
+//! - Fast paths for contiguous tensors (direct slice access, no index arithmetic)
+//! - Cache-friendly tiled matrix multiplication
+//! - Contiguous-aware in-place operations
+//! - Direct storage access for scalar/unary ops on contiguous data
 
 use crate::tensor::Tensor;
+use std::sync::Arc;
 
 // ── Broadcasting ───────────────────────────────────────────────────
 
@@ -32,7 +39,6 @@ pub fn broadcast_to(tensor: &Tensor, target_shape: &[usize]) -> Tensor {
 
     for i in 0..tgt_ndim {
         if i < pad {
-            // Padded dimension: stride 0, size will be from target
             new_strides[i] = 0;
         } else {
             let src_dim = i - pad;
@@ -41,7 +47,7 @@ pub fn broadcast_to(tensor: &Tensor, target_shape: &[usize]) -> Tensor {
             if src_size == tgt_size {
                 new_strides[i] = tensor.strides()[src_dim];
             } else if src_size == 1 {
-                new_strides[i] = 0; // broadcast: stride 0
+                new_strides[i] = 0;
             } else {
                 panic!(
                     "cannot broadcast dim {} from {} to {}",
@@ -59,13 +65,39 @@ pub fn broadcast_to(tensor: &Tensor, target_shape: &[usize]) -> Tensor {
     }
 }
 
+// ── Helper: contiguous data access ─────────────────────────────────
+
+/// Get a direct slice to contiguous tensor data. Returns None if not contiguous.
+#[inline]
+fn contiguous_slice(t: &Tensor) -> Option<&[f32]> {
+    if t.is_contiguous() {
+        let n = t.numel();
+        Some(&t.storage[t.storage_offset..t.storage_offset + n])
+    } else {
+        None
+    }
+}
+
 // ── Element-wise binary ops ────────────────────────────────────────
 
 fn elementwise_binary(a: &Tensor, b: &Tensor, op: fn(f32, f32) -> f32) -> Tensor {
     let out_shape = broadcast_shape(a.shape(), b.shape());
+    let n: usize = out_shape.iter().product();
+
+    // Fast path: both contiguous, same shape, no broadcasting needed
+    if a.shape() == b.shape() && a.shape() == out_shape.as_slice() {
+        if let (Some(a_data), Some(b_data)) = (contiguous_slice(a), contiguous_slice(b)) {
+            let mut result = Vec::with_capacity(n);
+            for i in 0..n {
+                result.push(op(a_data[i], b_data[i]));
+            }
+            return Tensor::from_data(result, out_shape);
+        }
+    }
+
+    // General path with broadcasting
     let a_bc = broadcast_to(a, &out_shape);
     let b_bc = broadcast_to(b, &out_shape);
-    let n: usize = out_shape.iter().product();
     let ndim = out_shape.len();
 
     let mut result = Vec::with_capacity(n);
@@ -75,7 +107,6 @@ fn elementwise_binary(a: &Tensor, b: &Tensor, op: fn(f32, f32) -> f32) -> Tensor
         let av = a_bc.get(&indices);
         let bv = b_bc.get(&indices);
         result.push(op(av, bv));
-        // increment indices
         for d in (0..ndim).rev() {
             indices[d] += 1;
             if indices[d] < out_shape[d] {
@@ -122,6 +153,11 @@ pub fn maximum(a: &Tensor, b: &Tensor) -> Tensor {
 
 /// Add a scalar to every element.
 pub fn add_scalar(a: &Tensor, s: f32) -> Tensor {
+    // Fast path for contiguous tensors: direct slice access
+    if let Some(data) = contiguous_slice(a) {
+        let result: Vec<f32> = data.iter().map(|&x| x + s).collect();
+        return Tensor::from_data(result, a.shape().to_vec());
+    }
     let data = a.to_vec();
     let result: Vec<f32> = data.iter().map(|&x| x + s).collect();
     Tensor::from_data(result, a.shape().to_vec())
@@ -129,6 +165,10 @@ pub fn add_scalar(a: &Tensor, s: f32) -> Tensor {
 
 /// Multiply every element by a scalar.
 pub fn mul_scalar(a: &Tensor, s: f32) -> Tensor {
+    if let Some(data) = contiguous_slice(a) {
+        let result: Vec<f32> = data.iter().map(|&x| x * s).collect();
+        return Tensor::from_data(result, a.shape().to_vec());
+    }
     let data = a.to_vec();
     let result: Vec<f32> = data.iter().map(|&x| x * s).collect();
     Tensor::from_data(result, a.shape().to_vec())
@@ -137,6 +177,11 @@ pub fn mul_scalar(a: &Tensor, s: f32) -> Tensor {
 // ── Element-wise unary ops ─────────────────────────────────────────
 
 fn elementwise_unary(a: &Tensor, op: fn(f32) -> f32) -> Tensor {
+    // Fast path for contiguous tensors
+    if let Some(data) = contiguous_slice(a) {
+        let result: Vec<f32> = data.iter().map(|&x| op(x)).collect();
+        return Tensor::from_data(result, a.shape().to_vec());
+    }
     let data = a.to_vec();
     let result: Vec<f32> = data.iter().map(|&x| op(x)).collect();
     Tensor::from_data(result, a.shape().to_vec())
@@ -192,11 +237,26 @@ pub fn add_(target: &mut Tensor, other: &Tensor) {
         target.shape(),
         "in-place op: result shape must match target shape"
     );
-    let other_bc = broadcast_to(other, &out_shape);
+
     let n = target.numel();
+
+    // Fast path: both contiguous, same shape
+    if target.is_contiguous() && other.shape() == target.shape() {
+        if let Some(other_data) = contiguous_slice(other) {
+            let storage = Arc::make_mut(&mut target.storage);
+            let off = target.storage_offset;
+            for i in 0..n {
+                storage[off + i] += other_data[i];
+            }
+            return;
+        }
+    }
+
+    // General path
+    let other_bc = broadcast_to(other, &out_shape);
     let ndim = target.ndim();
     let mut indices = vec![0usize; ndim];
-    let storage = std::sync::Arc::make_mut(&mut target.storage);
+    let storage = Arc::make_mut(&mut target.storage);
     for _ in 0..n {
         let offset = {
             let mut o = target.storage_offset;
@@ -219,9 +279,21 @@ pub fn add_(target: &mut Tensor, other: &Tensor) {
 /// In-place multiplication: self *= scalar.
 pub fn mul_scalar_(target: &mut Tensor, s: f32) {
     let n = target.numel();
+
+    // Fast path: contiguous
+    if target.is_contiguous() {
+        let storage = Arc::make_mut(&mut target.storage);
+        let off = target.storage_offset;
+        for i in 0..n {
+            storage[off + i] *= s;
+        }
+        return;
+    }
+
+    // General path
     let ndim = target.ndim();
     let mut indices = vec![0usize; ndim];
-    let storage = std::sync::Arc::make_mut(&mut target.storage);
+    let storage = Arc::make_mut(&mut target.storage);
     for _ in 0..n {
         let offset = {
             let mut o = target.storage_offset;
@@ -251,6 +323,11 @@ pub fn sub_(target: &mut Tensor, other: &Tensor) {
 
 /// Sum all elements, returning a scalar (1-element) tensor.
 pub fn sum(a: &Tensor) -> Tensor {
+    // Fast path for contiguous
+    if let Some(data) = contiguous_slice(a) {
+        let s: f32 = data.iter().sum();
+        return Tensor::from_data(vec![s], vec![1]);
+    }
     let s: f32 = a.to_vec().iter().sum();
     Tensor::from_data(vec![s], vec![1])
 }
@@ -268,12 +345,12 @@ pub fn sum_dim(a: &Tensor, dim: usize, keepdim: bool) -> Tensor {
     let out_numel: usize = out_shape.iter().product();
     let ndim = a.ndim();
     let mut result = vec![0.0f32; out_numel];
+    let out_strides = Tensor::contiguous_strides(&out_shape);
 
     let mut indices = vec![0usize; ndim];
     for out_idx in 0..out_numel {
         // Compute indices for the output position
         let mut remaining = out_idx;
-        let out_strides = Tensor::contiguous_strides(&out_shape);
         for d in 0..ndim {
             indices[d] = remaining / out_strides[d];
             remaining %= out_strides[d];
@@ -301,6 +378,11 @@ pub fn sum_dim(a: &Tensor, dim: usize, keepdim: bool) -> Tensor {
 
 /// Mean of all elements, returning a scalar tensor.
 pub fn mean(a: &Tensor) -> Tensor {
+    if let Some(data) = contiguous_slice(a) {
+        let s: f32 = data.iter().sum();
+        let n = data.len() as f32;
+        return Tensor::from_data(vec![s / n], vec![1]);
+    }
     let s: f32 = a.to_vec().iter().sum();
     let n = a.numel() as f32;
     Tensor::from_data(vec![s / n], vec![1])
@@ -333,7 +415,6 @@ pub fn argmax(a: &Tensor, dim: usize) -> Tensor {
     let out_strides = Tensor::contiguous_strides(&out_shape);
 
     for out_idx in 0..out_numel {
-        // Decode output index
         let mut remaining = out_idx;
         let mut oi = 0;
         for d in 0..ndim {
@@ -364,7 +445,15 @@ pub fn argmax(a: &Tensor, dim: usize) -> Tensor {
 
 // ── Matrix multiplication ──────────────────────────────────────────
 
+/// Tile size for cache-friendly matrix multiplication.
+/// Chosen to fit ~3 tiles of 32x32 f32 (12KB) in L1 cache.
+const TILE_SIZE: usize = 32;
+
 /// Matrix multiplication of two 2-D tensors: (M, K) x (K, N) -> (M, N).
+///
+/// Uses a tiled algorithm for better cache locality when tensors are
+/// contiguous. Falls back to strided access for non-contiguous (e.g.
+/// transposed) inputs.
 pub fn matmul(a: &Tensor, b: &Tensor) -> Tensor {
     assert_eq!(a.ndim(), 2, "matmul requires 2-D tensors");
     assert_eq!(b.ndim(), 2, "matmul requires 2-D tensors");
@@ -379,13 +468,59 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Tensor {
     let n = b.shape()[1];
 
     let mut result = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut s = 0.0f32;
-            for p in 0..k {
-                s += a.get(&[i, p]) * b.get(&[p, j]);
+
+    // Fast path: both contiguous — use tiled matmul for cache efficiency
+    if a.is_contiguous() && b.is_contiguous() {
+        let a_data = &a.storage[a.storage_offset..a.storage_offset + m * k];
+        let b_data = &b.storage[b.storage_offset..b.storage_offset + k * n];
+
+        // Tiled matmul: iterate over tiles of size TILE_SIZE
+        let ts = TILE_SIZE;
+        for i0 in (0..m).step_by(ts) {
+            let i_end = (i0 + ts).min(m);
+            for p0 in (0..k).step_by(ts) {
+                let p_end = (p0 + ts).min(k);
+                for j0 in (0..n).step_by(ts) {
+                    let j_end = (j0 + ts).min(n);
+                    // Compute tile: C[i0..i_end, j0..j_end] += A[i0..i_end, p0..p_end] * B[p0..p_end, j0..j_end]
+                    for i in i0..i_end {
+                        for p in p0..p_end {
+                            let a_val = a_data[i * k + p];
+                            for j in j0..j_end {
+                                result[i * n + j] += a_val * b_data[p * n + j];
+                            }
+                        }
+                    }
+                }
             }
-            result[i * n + j] = s;
+        }
+    } else if a.is_contiguous() {
+        // A is contiguous, B is strided (e.g. transposed)
+        let a_data = &a.storage[a.storage_offset..a.storage_offset + m * k];
+        let b_s0 = b.strides()[0];
+        let b_s1 = b.strides()[1];
+        let b_off = b.storage_offset;
+
+        for i in 0..m {
+            let a_row = &a_data[i * k..(i + 1) * k];
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += a_row[p] * b.storage[b_off + p * b_s0 + j * b_s1];
+                }
+                result[i * n + j] = s;
+            }
+        }
+    } else {
+        // General strided path
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += a.get(&[i, p]) * b.get(&[p, j]);
+                }
+                result[i * n + j] = s;
+            }
         }
     }
 
@@ -401,13 +536,29 @@ pub fn mv(a: &Tensor, b: &Tensor) -> Tensor {
     assert_eq!(b.shape()[0], k, "mv dimension mismatch");
 
     let mut result = vec![0.0f32; m];
-    for i in 0..m {
-        let mut s = 0.0f32;
-        for p in 0..k {
-            s += a.get(&[i, p]) * b.get(&[p]);
+
+    // Fast path: both contiguous
+    if a.is_contiguous() && b.is_contiguous() {
+        let a_data = &a.storage[a.storage_offset..a.storage_offset + m * k];
+        let b_data = &b.storage[b.storage_offset..b.storage_offset + k];
+        for i in 0..m {
+            let mut s = 0.0f32;
+            let a_row = &a_data[i * k..(i + 1) * k];
+            for p in 0..k {
+                s += a_row[p] * b_data[p];
+            }
+            result[i] = s;
         }
-        result[i] = s;
+    } else {
+        for i in 0..m {
+            let mut s = 0.0f32;
+            for p in 0..k {
+                s += a.get(&[i, p]) * b.get(&[p]);
+            }
+            result[i] = s;
+        }
     }
+
     Tensor::from_data(result, vec![m])
 }
 
@@ -482,11 +633,9 @@ mod tests {
     #[test]
     fn test_sum_dim() {
         let a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]);
-        // Sum along dim 0: [1+4, 2+5, 3+6] = [5, 7, 9]
         let s0 = sum_dim(&a, 0, false);
         assert_eq!(s0.shape(), &[3]);
         assert_eq!(s0.to_vec(), vec![5.0, 7.0, 9.0]);
-        // Sum along dim 1: [1+2+3, 4+5+6] = [6, 15]
         let s1 = sum_dim(&a, 1, false);
         assert_eq!(s1.shape(), &[2]);
         assert_eq!(s1.to_vec(), vec![6.0, 15.0]);
@@ -501,8 +650,6 @@ mod tests {
 
     #[test]
     fn test_matmul() {
-        // [1 2] x [5 6] = [1*5+2*7  1*6+2*8] = [19 22]
-        // [3 4]   [7 8]   [3*5+4*7  3*6+4*8]   [43 50]
         let a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]);
         let b = Tensor::from_data(vec![5.0, 6.0, 7.0, 8.0], vec![2, 2]);
         let c = matmul(&a, &b);
@@ -512,7 +659,6 @@ mod tests {
 
     #[test]
     fn test_matmul_non_square() {
-        // (2, 3) x (3, 2) = (2, 2)
         let a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]);
         let b = Tensor::from_data(vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0], vec![3, 2]);
         let c = matmul(&a, &b);
@@ -531,8 +677,25 @@ mod tests {
     }
 
     #[test]
+    fn test_matmul_large_tiled() {
+        // Test that tiled matmul gives correct results for larger matrices
+        let n = 64;
+        let a_data: Vec<f32> = (0..n * n).map(|i| (i % 7) as f32).collect();
+        let b_data: Vec<f32> = (0..n * n).map(|i| (i % 11) as f32).collect();
+        let a = Tensor::from_data(a_data.clone(), vec![n, n]);
+        let b = Tensor::from_data(b_data.clone(), vec![n, n]);
+        let c = matmul(&a, &b);
+        assert_eq!(c.shape(), &[n, n]);
+        // Verify a few elements
+        let mut expected_00 = 0.0f32;
+        for p in 0..n {
+            expected_00 += a_data[p] * b_data[p * n];
+        }
+        assert!((c.get(&[0, 0]) - expected_00).abs() < 1e-2);
+    }
+
+    #[test]
     fn test_broadcasting_add() {
-        // (2, 3) + (3,) -> (2, 3)
         let a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]);
         let b = Tensor::from_data(vec![10.0, 20.0, 30.0], vec![3]);
         let c = add(&a, &b);
@@ -542,7 +705,6 @@ mod tests {
 
     #[test]
     fn test_broadcasting_mul_column() {
-        // (2, 3) * (2, 1) -> (2, 3)
         let a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]);
         let b = Tensor::from_data(vec![10.0, 100.0], vec![2, 1]);
         let c = mul(&a, &b);
@@ -559,11 +721,29 @@ mod tests {
     }
 
     #[test]
+    fn test_inplace_add_contiguous_fast_path() {
+        // Verify the contiguous fast path produces same results
+        let mut a = Tensor::from_data(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]);
+        let b = Tensor::from_data(vec![10.0, 20.0, 30.0, 40.0], vec![2, 2]);
+        assert!(a.is_contiguous());
+        assert!(b.is_contiguous());
+        add_(&mut a, &b);
+        assert_eq!(a.to_vec(), vec![11.0, 22.0, 33.0, 44.0]);
+    }
+
+    #[test]
+    fn test_inplace_mul_scalar_contiguous() {
+        let mut a = Tensor::from_data(vec![1.0, 2.0, 3.0], vec![3]);
+        mul_scalar_(&mut a, 3.0);
+        assert_eq!(a.to_vec(), vec![3.0, 6.0, 9.0]);
+    }
+
+    #[test]
     fn test_argmax() {
         let a = Tensor::from_data(vec![1.0, 5.0, 3.0, 4.0, 2.0, 6.0], vec![2, 3]);
         let idx = argmax(&a, 1);
         assert_eq!(idx.shape(), &[2]);
-        assert_eq!(idx.to_vec(), vec![1.0, 2.0]); // max at col 1 and col 2
+        assert_eq!(idx.to_vec(), vec![1.0, 2.0]);
     }
 
     #[test]
