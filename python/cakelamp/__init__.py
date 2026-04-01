@@ -15,6 +15,9 @@ from cakelamp._cakelamp_core import (
 )
 
 from cakelamp.autograd import AutogradTensor, Function
+from cakelamp import functional as F
+from cakelamp import nn
+from cakelamp import optim
 
 # Re-export AutogradTensor as the primary Tensor
 Tensor = AutogradTensor
@@ -78,6 +81,9 @@ __all__ = [
     "AutogradTensor",
     "RawTensor",
     "Function",
+    "F",
+    "nn",
+    "optim",
     "matmul",
     "add",
     "mul",
