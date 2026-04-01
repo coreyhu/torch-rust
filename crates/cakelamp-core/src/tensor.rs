@@ -154,18 +154,24 @@ impl Tensor {
     }
 
     /// Flatten to a Vec<f32> in row-major order.
+    ///
+    /// Fast path: if the tensor is contiguous, this is a direct memcpy
+    /// from storage (no index arithmetic needed).
     pub fn to_vec(&self) -> Vec<f32> {
         let n = self.numel();
-        let mut result = Vec::with_capacity(n);
         let ndim = self.ndim();
         if ndim == 0 {
-            result.push(self.storage[self.storage_offset]);
-            return result;
+            return vec![self.storage[self.storage_offset]];
         }
+        // Fast path: contiguous tensor — direct slice copy
+        if self.is_contiguous() {
+            return self.storage[self.storage_offset..self.storage_offset + n].to_vec();
+        }
+        // General path: strided access with index arithmetic
+        let mut result = Vec::with_capacity(n);
         let mut indices = vec![0usize; ndim];
         for _ in 0..n {
             result.push(self.storage[self.linear_offset(&indices)]);
-            // increment indices (row-major order)
             for d in (0..ndim).rev() {
                 indices[d] += 1;
                 if indices[d] < self.shape[d] {

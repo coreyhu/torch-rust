@@ -15,3 +15,7 @@ pyo3 = { version = "0.22", features = ["extension-module"], optional = true }
 [features]
 default = []
 python = ["pyo3"]
+
+[[bench]]
+name = "bench_ops"
+harness = false
