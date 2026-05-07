@@ -1,2 +1,2 @@
-# cakelamp
-Built by Software Factory (project: cakelamp)
+# torch-rust
+PyTorch reimplemented in Rust. 100% built by agents
